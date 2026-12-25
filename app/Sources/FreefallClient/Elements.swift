@@ -68,6 +68,7 @@ public enum ElementReader {
     /// at most `limit`.
     public static func table(of app: NSRunningApplication?, mapping: Mapping?, jpeg: Data? = nil,
                              recognizer: TextRecognizing? = nil, windowOwner: ((CGPoint) -> pid_t?)? = nil,
+                             secureRects: (pid_t) -> [CGRect] = { SecureFields.rects(pid: $0) },
                              limit: Int = ElementOrdering.defaultLimit)
         -> (entries: [ElementEntry<ElementTarget>], truncated: Bool, textMs: Double?)
     {
@@ -77,16 +78,24 @@ public enum ElementReader {
             return ElementEntry(info: info, actionable: actionable.contains(info.role), snapshot: snap, ref: .ax(node))
         }
         let wasCut = found.count >= limit * 3
-        var textMs: Double?
-        if entries.count < textThreshold, let m = mapping, let jpeg, let recognizer, let pid = app?.processIdentifier {
-            let t0 = Date()
-            let foundText = recognizer.recognize(jpeg: jpeg, width: m.shotW, height: m.shotH)
-            textMs = Date().timeIntervalSince(t0) * 1000
-            entries += textEntries(foundText, mapping: m, pid: pid, secureRects: SecureFields.rects(pid: pid),
-                                   windowOwner: windowOwner)
-        }
+        let textMs = appendRecognizedText(to: &entries, mapping: mapping, jpeg: jpeg, recognizer: recognizer,
+                                          pid: app?.processIdentifier, windowOwner: windowOwner, secureRects: secureRects)
         let (numbered, cut) = ElementOrdering.numbered(entries, limit: limit)
         return (numbered, cut || wasCut, textMs)
+    }
+
+    /// Add recognized text rows only when AX exposed fewer than `textThreshold`
+    /// entries. Returns the recognition time in ms, or nil when skipped.
+    static func appendRecognizedText(to entries: inout [ElementEntry<ElementTarget>], mapping: Mapping?,
+                                     jpeg: Data?, recognizer: TextRecognizing?, pid: pid_t?,
+                                     windowOwner: ((CGPoint) -> pid_t?)?,
+                                     secureRects: (pid_t) -> [CGRect]) -> Double? {
+        guard entries.count < textThreshold, let m = mapping, let jpeg, let recognizer, let pid else { return nil }
+        let t0 = Date()
+        let foundText = recognizer.recognize(jpeg: jpeg, width: m.shotW, height: m.shotH)
+        let textMs = Date().timeIntervalSince(t0) * 1000
+        entries += textEntries(foundText, mapping: m, pid: pid, secureRects: secureRects(pid), windowOwner: windowOwner)
+        return textMs
     }
 
     /// Turn recognized lines into table rows: clamp boxes to the frame, map

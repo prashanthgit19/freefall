@@ -9,12 +9,34 @@ import Testing
 private final class FakeTextRecognizer: TextRecognizing {
     private let lock = NSLock()
     private var _calls = 0
+    private var _jpegs: [Data] = []
     let rows: [RecognizedText]
     init(_ rows: [RecognizedText]) { self.rows = rows }
     var calls: Int { lock.lock(); defer { lock.unlock() }; return _calls }
+    var jpegs: [Data] { lock.lock(); defer { lock.unlock() }; return _jpegs }
     func recognize(jpeg: Data, width: Int, height: Int) -> [RecognizedText] {
-        lock.lock(); _calls += 1; lock.unlock()
+        lock.lock(); _calls += 1; _jpegs.append(jpeg); lock.unlock()
         return TextRecognition.rows(rows, width: width, height: height)
+    }
+}
+
+/// Blocks on the first recognition until the test releases it, to queue a
+/// second frame while the element reader is still busy.
+private final class GatedTextRecognizer: TextRecognizing {
+    private let lock = NSLock()
+    private var _calls = 0
+    private var _jpegs: [Data] = []
+    let release = DispatchSemaphore(value: 0)
+    var calls: Int { lock.lock(); defer { lock.unlock() }; return _calls }
+    var jpegs: [Data] { lock.lock(); defer { lock.unlock() }; return _jpegs }
+    func recognize(jpeg: Data, width: Int, height: Int) -> [RecognizedText] {
+        lock.lock()
+        _calls += 1
+        _jpegs.append(jpeg)
+        let first = _calls == 1
+        lock.unlock()
+        if first { release.wait() }
+        return []
     }
 }
 
@@ -31,9 +53,43 @@ private func textRow(pid: Int32 = 42) -> ElementEntry<ElementTarget> {
                         ref: .text(TextTarget(x: x, y: y, w: w, h: h)))
 }
 
-private func waitUntil(_ timeout: Double = 2, _ cond: @escaping () -> Bool) async {
+private func axRow(pid: Int32 = 42) -> ElementEntry<ElementTarget> {
+    let info = AXElementInfo(role: "AXButton", title: "Button", x: 0, y: 0, w: 10, h: 10)
+    let snap = ElementSnapshot(role: "AXButton", name: "Button", frame: [0, 0, 10, 10], enabled: true, pid: pid)
+    return ElementEntry(info: info, actionable: true, snapshot: snap, ref: .ax(AXNode.application(pid: pid)))
+}
+
+private final class FlagPoster: EventPoster {
+    weak var executor: Executor?
+    var sawPreferAX: [Bool] = []
+    func post(_ e: OSEvent, to target: PostTarget) throws { sawPreferAX.append(executor?.preferAX ?? true) }
+}
+
+@discardableResult
+private func waitUntil(_ timeout: Double = 2, _ cond: @escaping () -> Bool) async -> Bool {
     let end = Date().addingTimeInterval(timeout)
     while !cond() && Date() < end { try? await Task.sleep(nanoseconds: 5_000_000) }
+    return cond()
+}
+
+/// Starts NSApplication (so this process is registered) and waits until
+/// `Apps.find` finds it; returns the process and the name that found it.
+@MainActor
+private func testProcess() async throws -> (app: NSRunningApplication, name: String) {
+    _ = NSApplication.shared
+    let deadline = Date().addingTimeInterval(5)
+    while Date() < deadline {
+        let app = NSRunningApplication.current
+        let pid = app.processIdentifier
+        let names = [app.bundleIdentifier, app.localizedName, app.executableURL?.lastPathComponent]
+            .compactMap { $0 }.filter { !$0.isEmpty }
+        if let name = names.first(where: { Apps.find($0)?.processIdentifier == pid }) {
+            return (app, name)
+        }
+        try? await Task.sleep(nanoseconds: 10_000_000)
+    }
+    let notFound: (app: NSRunningApplication, name: String)? = nil
+    return try #require(notFound, "Apps.find did not find the test process")
 }
 
 @Suite struct TextRecognitionTests {
@@ -79,8 +135,8 @@ private func waitUntil(_ timeout: Double = 2, _ cond: @escaping () -> Bool) asyn
         _ = VisionTextRecognizer(preferredLanguages: ["zh-Hans-CN"])
     }
 
-    @Test func wholeScreenTextRowsRequireTheFrontmostWindowToBelongToTheTarget() async throws {
-        let app = NSRunningApplication.current
+    @MainActor @Test func wholeScreenTextRowsRequireTheFrontmostWindowToBelongToTheTarget() async throws {
+        let (app, name) = try await testProcess()
         let target = app.processIdentifier
         let fake = FakeTextRecognizer([
             RecognizedText(text: "Visible", rect: CGRect(x: 100, y: 100, width: 80, height: 20)),
@@ -100,19 +156,98 @@ private func waitUntil(_ timeout: Double = 2, _ cond: @escaping () -> Bool) asyn
         #expect(all.filter { $0.info.source == "text" }.count == 2)
 
         // ClientSession asks the window owner in whole-screen capture.
-        let current = app.bundleIdentifier ?? app.localizedName ?? ""
-        guard !current.isEmpty, Apps.find(current)?.processIdentifier == target else { return }
         var cfg = SessionConfig()
         cfg.mode = .dryRun
         cfg.captureEnabled = false
-        cfg.targetApp = current
+        cfg.targetApp = name
         cfg.textRecognizer = FakeTextRecognizer(fake.rows)
         var asked: [CGPoint] = []
         cfg.windowOwner = { p in asked.append(p); return owner(p) }
         let s = ClientSession(config: cfg)
         s.refreshElements(seq: 1, mapping: unitMapping, jpeg: Data([0xFF, 0xD8]))
-        await waitUntil { !s.elementReads.isEmpty }
+        #expect(await waitUntil { !s.elementReads.isEmpty })
         #expect(asked.count == 2)
+    }
+
+    @Test func tableUsesSecureFieldRectsToDropRecognizedText() async throws {
+        let app = NSRunningApplication.current
+        let fake = FakeTextRecognizer([
+            RecognizedText(text: "Password", rect: CGRect(x: 10, y: 10, width: 100, height: 20)),
+            RecognizedText(text: "Export", rect: CGRect(x: 200, y: 10, width: 60, height: 20)),
+        ])
+        let field = CGRect(x: 0, y: 0, width: 50, height: 50)
+        var askedPID: pid_t?
+        let (entries, _, _) = ElementReader.table(of: app, mapping: unitMapping, jpeg: Data([0xFF, 0xD8]),
+                                                  recognizer: fake, secureRects: { pid in
+            askedPID = pid
+            return [field]  // overlaps "Password" only; an empty list would keep both rows
+        })
+        #expect(askedPID == app.processIdentifier)
+        #expect(entries.filter { $0.info.source == "text" }.map(\.info.label) == ["Export"])
+    }
+
+    @Test func textRecognitionRunsOnlyBelowTextThreshold() {
+        var full = Array(repeating: axRow(), count: ElementReader.textThreshold)
+        let skipped = FakeTextRecognizer([RecognizedText(text: "Export", rect: CGRect(x: 100, y: 100, width: 80, height: 20))])
+        let skippedMs = ElementReader.appendRecognizedText(to: &full, mapping: unitMapping, jpeg: Data([0xFF, 0xD8]),
+                                                           recognizer: skipped, pid: 42, windowOwner: nil,
+                                                           secureRects: { _ in [] })
+        #expect(skippedMs == nil && skipped.calls == 0)
+        #expect(full.count == ElementReader.textThreshold)
+
+        var below = Array(repeating: axRow(), count: ElementReader.textThreshold - 1)
+        let ran = FakeTextRecognizer([RecognizedText(text: "Export", rect: CGRect(x: 100, y: 100, width: 80, height: 20))])
+        let ranMs = ElementReader.appendRecognizedText(to: &below, mapping: unitMapping, jpeg: Data([0xFF, 0xD8]),
+                                                       recognizer: ran, pid: 42, windowOwner: nil,
+                                                       secureRects: { _ in [] })
+        #expect(ranMs != nil && ran.calls == 1)
+        #expect(below.filter { $0.info.source == "text" }.map(\.info.label) == ["Export"])
+    }
+
+    @MainActor @Test func frameJPEGReachesRefreshElementsForNewAndWaitingFrames() async throws {
+        let (app, name) = try await testProcess()
+        var cfg = SessionConfig()
+        cfg.mode = .dryRun
+        cfg.captureEnabled = false
+        cfg.targetApp = name
+        cfg.windowOwner = { _ in app.processIdentifier }
+        let recognizer = GatedTextRecognizer()
+        cfg.textRecognizer = recognizer
+        let s = ClientSession(config: cfg)
+        s.connection.openForTests()
+        defer { recognizer.release.signal() }
+        let first = Data([0xFF, 0xD8, 1])
+        let waiting = Data([0xFF, 0xD8, 2])
+        let display = unitMapping.display
+        s.sendFrame(CapturedFrame(jpeg: first, seq: 1, ts: s.clock.now(), width: 1000, height: 1000,
+                                  display: display, changedRect: []))
+        #expect(await waitUntil { recognizer.calls == 1 })
+        // The second frame arrives while the first element read is still running.
+        s.sendFrame(CapturedFrame(jpeg: waiting, seq: 2, ts: s.clock.now(), width: 1000, height: 1000,
+                                  display: display, changedRect: []))
+        let pending = try #require(s.pendingElements)
+        #expect(pending.jpeg == waiting)
+        recognizer.release.signal()
+        #expect(await waitUntil { recognizer.calls == 2 && s.elementReads.count == 2 })
+        #expect(recognizer.jpegs == [first, waiting])
+    }
+
+    @MainActor @Test func backgroundTextRowPressDisablesAXFirstAndRestoresIt() {
+        let entry = textRow()
+        let target: TextTarget
+        if case .text(let t) = entry.ref { target = t } else {
+            Issue.record("not a text target")
+            return
+        }
+        let poster = FlagPoster()
+        let bg = Executor(mode: .background, targetApp: "FixtureApp", poster: poster)
+        poster.executor = bg
+        bg.appPID = { _ in 42 }
+        bg.preferAX = true
+        let out = bg.executeTextElement(.pressElement(n: 1), target: target, expected: entry.snapshot, mapping: unitMapping)
+        #expect(out.ok && out.via == "pid-events")
+        #expect(!poster.sawPreferAX.isEmpty && poster.sawPreferAX.allSatisfy { !$0 })
+        #expect(bg.preferAX, "restores preferAX after the background press")
     }
 
     @Test func visionBoxesMapFromBottomLeftNormalizedToTopLeftPixels() {
@@ -255,9 +390,7 @@ private func waitUntil(_ timeout: Double = 2, _ cond: @escaping () -> Bool) asyn
     }
 
     @MainActor @Test func sessionRunsATextRowPressAndLogsRecognition() async throws {
-        let current = NSRunningApplication.current
-        let name = current.bundleIdentifier ?? current.localizedName ?? ""
-        guard !name.isEmpty, Apps.find(name)?.processIdentifier == current.processIdentifier else { return }
+        let (current, name) = try await testProcess()
 
         // Recognition timing is logged with the observation clock, and the row is accepted.
         var cfg = SessionConfig()
@@ -271,7 +404,7 @@ private func waitUntil(_ timeout: Double = 2, _ cond: @escaping () -> Bool) asyn
         var logs: [String] = []
         s.events.log = { logs.append($0) }
         s.refreshElements(seq: 1, mapping: unitMapping, jpeg: Data([0xFF, 0xD8]))
-        await waitUntil { !s.elementReads.isEmpty }
+        #expect(await waitUntil { !s.elementReads.isEmpty })
         #expect(fake.calls == 1)
         #expect(logs.contains { $0.contains("text recognition:") && $0.contains("observation clock") })
 
@@ -282,7 +415,7 @@ private func waitUntil(_ timeout: Double = 2, _ cond: @escaping () -> Bool) asyn
         off.textRecognizer = fakeOff
         let s2 = ClientSession(config: off)
         s2.refreshElements(seq: 1, mapping: unitMapping, jpeg: Data([0xFF, 0xD8]))
-        await waitUntil { !s2.elementReads.isEmpty }
+        #expect(await waitUntil { !s2.elementReads.isEmpty })
         #expect(fakeOff.calls == 0)
 
         // runElement dispatches a text row to the executor's text path.
@@ -294,16 +427,44 @@ private func waitUntil(_ timeout: Double = 2, _ cond: @escaping () -> Bool) asyn
         s.queue = [WireCommand(cmdID: "c1", line: "press #1", frameSeq: nil, mode: "dry-run",
                                element: .init(table: table, n: 1))]
         s.pump()
-        await waitUntil { !done.isEmpty }
+        #expect(await waitUntil { !done.isEmpty })
         let first = try #require(done.first)
         #expect(first.ok && first.via == "dry-run" && first.observed["source"] == "text")
         #expect(first.planned.contains { $0.kind == .mouseDown && $0.x == 140.5 && $0.y == 110.5 })
     }
 
+    @MainActor @Test func runElementUsesTheCommandsOwnFrameMappingNotTheLatest() async throws {
+        let (current, name) = try await testProcess()
+        var cfg = SessionConfig()
+        cfg.mode = .dryRun
+        cfg.captureEnabled = false
+        cfg.targetApp = name
+        cfg.textRecognitionEnabled = false
+        let s = ClientSession(config: cfg)
+        let old = Mapping(shotW: 1000, shotH: 1000,
+                          display: DisplayGeometry(id: 1, x: 100, y: 50, widthPt: 1000, heightPt: 1000, scale: 1))
+        let latest = Mapping(shotW: 1000, shotH: 1000,
+                             display: DisplayGeometry(id: 2, x: 1000, y: 0, widthPt: 1000, heightPt: 1000, scale: 1))
+        s.frames[1] = old
+        s.frames[2] = latest
+        s.latest = latest
+        let entry = textRow(pid: current.processIdentifier)
+        let table = s.tables.add([entry])
+        var done: [ExecOutcome] = []
+        s.events.commandDone = { _, out in done.append(out) }
+        s.queue = [WireCommand(cmdID: "c1", line: "press #1", frameSeq: 1, mode: "dry-run",
+                               element: .init(table: table, n: 1))]
+        s.pump()
+        #expect(await waitUntil { !done.isEmpty })
+        let first = try #require(done.first)
+        #expect(first.ok && first.via == "dry-run")
+        // Frame 1 maps pixel (140, 110) to global (240.5, 160.5); the latest
+        // frame would put it at (1140.5, 110.5).
+        #expect(first.planned.contains { $0.kind == .mouseDown && $0.x == 240.5 && $0.y == 160.5 })
+    }
+
     @MainActor @Test func textRowDrawIsShownAndHonoursPaused() async throws {
-        let current = NSRunningApplication.current
-        let name = current.bundleIdentifier ?? current.localizedName ?? ""
-        guard !name.isEmpty, Apps.find(name)?.processIdentifier == current.processIdentifier else { return }
+        let (current, name) = try await testProcess()
         var cfg = SessionConfig()
         cfg.mode = .dryRun
         cfg.captureEnabled = false
@@ -319,7 +480,7 @@ private func waitUntil(_ timeout: Double = 2, _ cond: @escaping () -> Bool) asyn
         s.queue = [WireCommand(cmdID: "d1", line: #"box #1 "Export""#, frameSeq: nil, mode: "dry-run",
                                element: .init(table: table, n: 1))]
         s.pump()
-        await waitUntil { done.count == 1 }
+        #expect(await waitUntil { done.count == 1 })
         let first = try #require(done.first)
         #expect(first.ok && first.via == "overlay")
         let store = try #require(s.overlay?.drawing.store)
@@ -330,7 +491,7 @@ private func waitUntil(_ timeout: Double = 2, _ cond: @escaping () -> Bool) asyn
         s.queue = [WireCommand(cmdID: "d2", line: "circle #1", frameSeq: nil, mode: "dry-run",
                                element: .init(table: table, n: 1))]
         s.pump()
-        await waitUntil { done.count == 2 }
+        #expect(await waitUntil { done.count == 2 })
         #expect(done.count == 2 && !done[1].ok && done[1].error?.hasPrefix("draw_paused") == true)
         // Pausing clears the drawings (DrawOverlay.setPaused), and the refused line adds none.
         #expect(store.items.isEmpty)
