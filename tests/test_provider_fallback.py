@@ -190,6 +190,16 @@ def test_non_retryable_400_does_not_fall_back():
     assert result.failed_model == "openai:main"
 
 
+def test_stop_while_switching_does_not_send_frames_to_the_fallback():
+    primary = FailingProvider("openai:main", ProviderError("HTTP 429 from api.example", retryable=True))
+    fallback = FakeProvider("backup", script='done "ok"\n')
+    brain, _, _ = make_brain(primary, [fallback], callback=lambda a, b: brain.killswitch.trigger("user stop"))
+    result = asyncio.run(brain.run("test"))
+    assert result.status == "stopped"
+    assert len(primary.calls) == 1 and fallback.calls == []
+    assert brain.provider is primary  # the fallback was never selected or sent a request
+
+
 def test_failure_after_first_chunk_is_not_retried():
     primary = FailingProvider(
         "openai:main", ProviderError("HTTP 503 from api.example", retryable=True), after_chunk=True
