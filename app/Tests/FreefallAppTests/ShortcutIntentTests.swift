@@ -33,11 +33,8 @@ private func shortcutState() -> (state: AppState, directory: URL, keychainServic
 
 @MainActor
 @Test func shortcutAskDefaultsToDryRunAndReturnsTheFinalAnswer() async throws {
-    let before = HistoryStore.enabled
-    HistoryStore.enabled = false
     let (state, dir, savedKeychain) = shortcutState()
     defer {
-        HistoryStore.enabled = before
         KeychainStore.service = savedKeychain
         try? FileManager.default.removeItem(at: dir)
     }
@@ -80,11 +77,8 @@ private func shortcutState() -> (state: AppState, directory: URL, keychainServic
 
 @MainActor
 @Test func shortcutAskFallsBackToTheDoneSummaryAndRefusesUnsafeOrBusyCalls() async {
-    let before = HistoryStore.enabled
-    HistoryStore.enabled = false
     let (state, dir, savedKeychain) = shortcutState()
     defer {
-        HistoryStore.enabled = before
         KeychainStore.service = savedKeychain
         try? FileManager.default.removeItem(at: dir)
     }
@@ -137,11 +131,8 @@ private func shortcutState() -> (state: AppState, directory: URL, keychainServic
 
 @MainActor
 @Test func shortcutStopEndsARunningAskAndDropsPendingText() async {
-    let before = HistoryStore.enabled
-    HistoryStore.enabled = false
     let (state, dir, savedKeychain) = shortcutState()
     defer {
-        HistoryStore.enabled = before
         KeychainStore.service = savedKeychain
         try? FileManager.default.removeItem(at: dir)
     }
@@ -170,11 +161,8 @@ private func shortcutState() -> (state: AppState, directory: URL, keychainServic
 
 @MainActor
 @Test func shortcutAskReturnsReadinessProblemWithoutSendingOrSwitching() async {
-    let before = HistoryStore.enabled
-    HistoryStore.enabled = false
     let (state, dir, savedKeychain) = shortcutState()
     defer {
-        HistoryStore.enabled = before
         KeychainStore.service = savedKeychain
         try? FileManager.default.removeItem(at: dir)
     }
@@ -208,11 +196,8 @@ private func shortcutState() -> (state: AppState, directory: URL, keychainServic
 
 @MainActor
 @Test func cancellingShortcutAskStopsPromptlyAndRestoresPreviousMode() async {
-    let before = HistoryStore.enabled
-    HistoryStore.enabled = false
     let (state, dir, savedKeychain) = shortcutState()
     defer {
-        HistoryStore.enabled = before
         KeychainStore.service = savedKeychain
         try? FileManager.default.removeItem(at: dir)
     }
